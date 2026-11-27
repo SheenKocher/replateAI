@@ -7,6 +7,17 @@ from datetime import datetime
 from google import genai
 from google.genai import types
 
+from utils.sustainability import FACTORS
+
+
+_DEFAULT_MODEL = "gemini-3.5-flash-lite"
+
+
+def _model_priority(name):
+    version = re.search(r"gemini-(\d+)(?:\.(\d+))?", name)
+    major, minor = (int(version[1]), int(version[2] or 0)) if version else (0, 0)
+    return (name != _DEFAULT_MODEL, "flash" not in name, "preview" in name, -major, -minor, name)
+
 
 _PRO_MODEL_RE = re.compile(r"(^|[-/])pro($|[-])", re.IGNORECASE)
 
@@ -26,7 +37,13 @@ class GenAIRecipeGenerator:
 
         :param api_key: API key for Google GenAI.
         """
-        self.client = genai.Client(api_key=api_key)
+        self.client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                timeout=20000,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
+        )
         self._model_cache = []
         self._model_cache_at = 0.0
         self._model_index = 0
@@ -61,12 +78,12 @@ class GenAIRecipeGenerator:
                 continue
             normalized = self._normalize_model_name(name)
             name_lower = normalized.lower()
-            if "embedding" in name_lower:
+            if any(kind in name_lower for kind in ("embedding", "image", "tts", "audio", "live", "robotics", "computer-use")):
                 continue
             if _PRO_MODEL_RE.search(name_lower):
                 continue
             supported = self._get_model_attr(
-                model, "supported_generation_methods", "supportedGenerationMethods"
+                model, "supported_actions", "supported_generation_methods", "supportedGenerationMethods"
             )
             if supported:
                 supported_lower = {str(method).lower() for method in supported}
@@ -83,7 +100,7 @@ class GenAIRecipeGenerator:
                 continue
             seen.add(name)
             filtered.append(name)
-        return filtered
+        return sorted(filtered, key=_model_priority)
 
     def _get_available_models(self) -> list[str]:
         now = time.monotonic()
@@ -96,8 +113,8 @@ class GenAIRecipeGenerator:
                 pass
             self._model_cache_at = now
         if self._model_cache:
-            return list(self._model_cache)
-        return ["gemini-1.5-flash", "gemini-2.0-flash-lite"]
+            return sorted(set([_DEFAULT_MODEL, *self._model_cache]), key=_model_priority)
+        return [_DEFAULT_MODEL]
 
     def _request_with_failover(self, request_fn, response_fn):
         models = self._get_available_models()
@@ -105,15 +122,17 @@ class GenAIRecipeGenerator:
             raise RuntimeError("No Gemini models available for generation.")
         start = self._model_index % len(models)
         last_exc = None
-        for offset in range(len(models)):
+        for offset in range(min(len(models), 2)):
             model = models[(start + offset) % len(models)]
             try:
                 response = request_fn(model)
                 result = response_fn(response)
-                self._model_index = (start + offset + 1) % len(models)
+                self._model_index = (start + offset) % len(models)
                 return result
             except Exception as exc:
                 last_exc = exc
+                if getattr(exc, "code", None) in (400, 401, 403, 429):
+                    raise
         if last_exc:
             raise last_exc
         raise RuntimeError("Gemini request failed without a captured exception.")
@@ -136,10 +155,14 @@ class GenAIRecipeGenerator:
             "Do NOT include single quotes, trailing commas, comments, code fences, markdown, or any extra text.  "
             "Output JSON must have exactly these keys:\n"
             '  "name": string,\n'
-            '  "ingredients": [{"item": string, "amount": string}, ...],\n'
+            '  "ingredients": [{"item": string, "amount": string, "grams": number or null, "food_category": string}, ...],\n'
             '  "instructions": [string, ...],\n'
             '  "nutrition": {string: string, ...},\n'
             '  "shopping_list": [string, ...]\n'
+            "For every ingredient, estimate its uncooked weight in grams for the WHOLE recipe, not per serving. "
+            "Use null if weight cannot reasonably be estimated. Choose food_category only from "
+            + json.dumps(list(FACTORS)) +
+            ", or Unknown if no suitable category exists. Do not classify composite foods as a single raw ingredient. "
             "If the user gives no ingredients, generate a completely random recipe with a unique never-before-seen name."
         )
 

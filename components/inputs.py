@@ -1,7 +1,7 @@
 import streamlit as st
 
 
-def get_user_input():
+def get_user_input(has_api_key: bool = False):
     """
     Get user input from the sidebar for ingredients, dietary restrictions, servings, and actions.
     Returns:
@@ -125,18 +125,21 @@ def get_user_input():
         '<p class="helper-text">Generate a recipe, surprise yourself, or clear history.</p>',
         unsafe_allow_html=True,
     )
-    # disable Generate if no ingredients
-    generate_disabled = len(ingredients) == 0
+    # Enable generation only when ingredients and an API key are provided.
+    generate_disabled = not ingredients or not has_api_key
     do_generate = st.sidebar.button(
         "🍴 Generate Recipe",
         use_container_width=True,
         key="do_generate",
         disabled=generate_disabled,
     )
-    if generate_disabled:
+    if not ingredients:
         st.sidebar.caption("Add at least one ingredient to enable this button.")
     do_random = st.sidebar.button(
-        "🎲 Surprise Me!", use_container_width=True, key="do_random"
+        "🎲 Surprise Me!",
+        use_container_width=True,
+        key="do_random",
+        disabled=not has_api_key,
     )
     do_clear = st.sidebar.button(
         "🗑️ Clear All History", use_container_width=True, key="do_clear"

@@ -1,5 +1,4 @@
 import json
-import os
 import random
 import re
 import traceback
@@ -10,13 +9,12 @@ from pathlib import Path
 import altair as alt
 import pandas as pd
 import streamlit as st
-from dotenv import load_dotenv
 from streamlit_local_storage import LocalStorage
 
 from components.display import display_recipe
 from components.inputs import get_user_input
+from components.sustainability import render_sustainability
 from utils.genai_client import GenAIRecipeGenerator
-from utils.image_fetcher import UnsplashImageFetcher
 
 # ─── Storage class using browser localStorage ───────────────────
 _local = LocalStorage()
@@ -80,6 +78,7 @@ class Storage:
         }
         history.append(entry)
         _local.setItem("pantrypal_history", json.dumps(history, indent=2))
+        return entry
 
     def delete_recipe(self, entry_id: str):
         """
@@ -135,6 +134,8 @@ def render_analysis():
     if not history:
         st.error("📈 No recipe history found to analyze.")
         return
+
+    render_sustainability(history)
 
     # ─── Nutrition DataFrame ───────────────────────────────────
     nutri_rows = []
@@ -258,24 +259,23 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# ─── Load env & init clients ─────────────────────
-load_dotenv()
-GOOGLE_KEY = st.secrets["GOOGLE_AI_API_KEY"]
-UNSPLASH_KEY = st.secrets["UNSPLASH_ACCESS_KEY"]
+# ─── User API key ───────────────────────────────
+api_key = st.sidebar.text_input(
+    "Gemini API key",
+    type="password",
+    key="gemini_api_key",
+    help="Used for your current session. Not saved in recipe history.",
+).strip()
+if not api_key:
+    st.sidebar.info("Enter your Gemini API key to generate recipes.")
 
-if not GOOGLE_KEY:
-    st.sidebar.error("🔑 Missing GOOGLE_AI_API_KEY — AI disabled.")
-if not UNSPLASH_KEY:
-    st.sidebar.error("🖼️ Missing UNSPLASH_ACCESS_KEY — Images disabled.")
-
-ai_gen = GenAIRecipeGenerator(GOOGLE_KEY) if GOOGLE_KEY else None
-img_fetch = UnsplashImageFetcher(UNSPLASH_KEY) if UNSPLASH_KEY else None
+ai_gen = GenAIRecipeGenerator(api_key) if api_key else None
 
 # ─── Instantiate Storage ─────────────────────────
 storage = Storage()
 
 # ─── Sidebar inputs ──────────────────────────────
-ingredients, restrictions, servings, do_generate, do_clear, do_random = get_user_input()
+ingredients, restrictions, servings, do_generate, do_clear, do_random = get_user_input(has_api_key=bool(api_key))
 st.sidebar.markdown("### Analytics")
 st.sidebar.markdown("Track your recipe generation history and view trends over time.")
 view_stats = st.sidebar.button("📊 View Analytics")
@@ -304,20 +304,18 @@ try:
         else:
             with st.spinner("🔀 Generating a surprise recipe…"):
                 recipe = ai_gen.generate([], restrictions, servings)
+                recipe["servings"] = servings
+                recipe["ingredient_details"] = recipe["ingredients"]
                 recipe_ings = normalize_ingredients(recipe["ingredients"])
                 recipe["ingredients"] = recipe_ings
-                images = (
-                    img_fetch.fetch_images(recipe["name"], n=5) if img_fetch else []
-                )
                 st.session_state.temp = {
                     "recipe": recipe,
                     "recipe_ings": recipe_ings,
-                    "image_options": images,
                     "user_ings": [],
                 }
                 st.session_state.pop("current", None)
 
-    # ── Generate + stage images ────────────────────
+    # ── Generate recipe ────────────────────────────
     if do_generate:
         if not ingredients:
             st.warning("✏️ Please add at least one ingredient.")
@@ -326,23 +324,42 @@ try:
         else:
             with st.spinner("👩‍🍳 Generating your recipe…"):
                 recipe = ai_gen.generate(ingredients, restrictions, servings)
+                recipe["servings"] = servings
+                recipe["ingredient_details"] = recipe["ingredients"]
                 recipe_ings = normalize_ingredients(recipe["ingredients"])
                 recipe["ingredients"] = recipe_ings
-                images = (
-                    img_fetch.fetch_images(recipe["name"], n=5) if img_fetch else []
-                )
                 st.session_state.temp = {
                     "recipe": recipe,
                     "recipe_ings": recipe_ings,
-                    "image_options": images,
                     "user_ings": ingredients,
                 }
                 st.session_state.pop("current", None)
+
+    # ── Save new recipes ───────────────────────────
+    if "temp" in st.session_state:
+        temp = st.session_state.temp
+        recipe = temp["recipe"]
+        recipe_ings = temp["recipe_ings"]
+        user_ings = temp["user_ings"]
+        entry = storage.save_recipe(recipe, "", user_ings, {})
+        st.session_state.history = storage.load_history()
+        st.session_state.current = entry
+        st.session_state.pop("temp")
 
     # ── Display current recipe ──────────────────────
     if "current" in st.session_state:
         cur = st.session_state.current
         st.title(f"🍲 {cur['recipe']['name']}")
+        if ai_gen and st.button("Suggest ingredient substitutions", key="suggest_substitutions"):
+            missing = [
+                ing for ing in cur["recipe"]["ingredients"]
+                if ing.lower() not in {u.lower() for u in cur["user_ings"]}
+            ]
+            try:
+                with st.spinner("Finding substitutions…"):
+                    cur["substitutions"] = ai_gen.get_substitutions(missing) if missing else {}
+            except Exception:
+                st.warning("Substitutions are unavailable right now. Your recipe is ready below.")
         display_recipe(
             cur["recipe"],
             cur["recipe"]["ingredients"],
@@ -351,59 +368,6 @@ try:
             cur["substitutions"],
             key_prefix="current",
         )
-
-    # ── Image picker for new recipes ───────────────
-    elif "temp" in st.session_state:
-        temp = st.session_state.temp
-        st.header("🖼️ Pick a Hero Image")
-        opts = temp["image_options"]
-
-        if not opts:
-            # finalize immediately if no images
-            image_url = ""
-            recipe = temp["recipe"]
-            recipe_ings = temp["recipe_ings"]
-            user_ings = temp["user_ings"]
-            missing = [
-                ing
-                for ing in recipe_ings
-                if ing.lower() not in {u.lower() for u in user_ings}
-            ]
-            subs = ai_gen.get_substitutions(missing) if (ai_gen and missing) else {}
-            storage.save_recipe(recipe, image_url, user_ings, subs)
-            st.session_state.history = storage.load_history()
-            st.session_state.current = st.session_state.history[-1]
-            st.session_state.pop("temp")
-            st.stop()
-        else:
-            cols = st.columns(min(len(opts), 3))
-            for idx, url in enumerate(opts):
-                with cols[idx % len(cols)]:
-                    st.image(url, use_container_width=True)
-                    st.caption(f"Option {idx + 1}")
-
-            choice = st.radio(
-                "Select an image (and click Confirm Image twice to confirm):",
-                options=list(range(len(opts))),
-                format_func=lambda i: f"Option {i + 1}",
-            )
-
-            if st.button("Confirm Image (click twice)  ✅"):
-                image_url = opts[choice]
-                recipe = temp["recipe"]
-                recipe_ings = temp["recipe_ings"]
-                user_ings = temp["user_ings"]
-                missing = [
-                    ing
-                    for ing in recipe_ings
-                    if ing.lower() not in {u.lower() for u in user_ings}
-                ]
-                subs = ai_gen.get_substitutions(missing) if (ai_gen and missing) else {}
-                storage.save_recipe(recipe, image_url, user_ings, subs)
-                st.session_state.history = storage.load_history()
-                st.session_state.current = st.session_state.history[-1]
-                st.session_state.pop("temp")
-                st.stop()
 
     # ── History or welcome ──────────────────────────
     else:
